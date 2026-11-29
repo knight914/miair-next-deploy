@@ -4,6 +4,14 @@
 
 **这不是 MiAir 官方仓库，也不是对最新版的替代推荐。** 上游：[deerwan/miair-next](https://github.com/deerwan/miair-next)。本部署包复现历史部署分支，固定源码提交和补丁内容，不追随 `latest`。老版本可能缺少上游后续修复；仅在可信局域网使用，部署前评估上游最新版本。
 
+## MA投放小爱没有声音？先看这里
+
+**[专项教程：Music Assistant → MiAir → 小爱，进度走但无声的排查与修复](docs/music-assistant-no-sound.md)**
+
+覆盖MA与手机投放差异、RAOP RSA-OAEP、ALAC解码、OH2P的MP3输出、音箱HTTP回连、音量为零及断流排查，并说明现有补丁究竟解决哪一层、哪些试验修复尚未验收。已有MiAir的读者不必先重装。
+
+此前独立的[小爱语音点歌接入MA教程](https://github.com/knight914/fnmusic-miot-music-assistant/blob/main/docs/DEPLOYMENT.md)也已收录链接；语音触发与音频投放是两条链路，不混为一谈。
+
 ## 需要什么
 
 - Linux 主机 / NAS，Docker Engine 与 Docker Compose v2；x86-64 或 ARM64。
