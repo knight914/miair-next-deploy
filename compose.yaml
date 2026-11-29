@@ -1,0 +1,17 @@
+services:
+  miair:
+    build:
+      context: ./.build/upstream
+    image: miair-next-local:0.6.1-compat1
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      MIAIR_WEB_PORT: "${MIAIR_WEB_PORT:-8300}"
+      MIAIR_HOSTNAME: "${MIAIR_HOSTNAME:-}"
+    volumes:
+      - ./data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

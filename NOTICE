@@ -1,0 +1,23 @@
+MiAir Next deployment recipe and compatibility patches
+SPDX-License-Identifier: GPL-3.0-or-later
+
+Upstream: https://github.com/deerwan/miair-next
+Pinned source: d052ff5e2cfa3f3f6383ac92d4d2a709d4a128bb
+
+The compatibility patch is a derivative of MiAir Next, distributed under
+GPL-3.0-or-later. Preserve upstream copyright and license notices.
+
+The upstream README identifies components derived from:
+- KiriChen-Wind/MiAir (MIT): DLNA and Xiaomi cloud engine portions
+- openairplay/airplay2-receiver (Apache-2.0): AirPlay protocol portions
+- fairplay3 and other GPL-covered components
+
+The prepare script fetches the complete pinned upstream source, retaining its
+license files and notices. See that source for individual component attribution.
+This repository does not distribute a prebuilt container image, dependencies,
+private credentials, user configuration, or production data.
+
+Do not relicense the combined project as MIT. If redistributing a built image,
+comply with the applicable licenses and provide its complete corresponding source,
+including your modifications and build instructions; this patch repository alone
+is not a substitute for complete corresponding source.

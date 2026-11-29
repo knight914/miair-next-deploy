@@ -1,0 +1,9 @@
+data/
+.env
+.build/
+__pycache__/
+*.pyc
+*.log
+*.bak
+*.db
+.DS_Store

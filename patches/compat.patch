@@ -1,0 +1,123 @@
+--- a/backend/app/engine/airplay/server.py
++++ b/backend/app/engine/airplay/server.py
+@@ -456,8 +456,9 @@
+         self._rtsp_thread: threading.Thread | None = None
+         self._running = False
+ 
+-        # 音频流服务器 - 统一使用 WAV 输出（零编码延迟，不卡顿）
+-        self._stream_server = AudioStreamServer(hostname, 0, audio_format="wav")
++        # OH2P 对长 WAV 拉流兼容性不稳定；仅 Pro 使用 MP3，其他设备保持 WAV。
++        stream_format = "mp3" if speaker_hardware.upper() == "OH2P" else "wav"
++        self._stream_server = AudioStreamServer(hostname, 0, audio_format=stream_format)
+         self.stream_port = 0
+ 
+         # mDNS 广播
+@@ -1082,12 +1083,13 @@
+     def _decrypt_rsa_aes_key(self, encrypted_key: bytes) -> bytes:
+         """使用 AirPort 私钥解密 AES 密钥"""
+         from Crypto.PublicKey import RSA
+-        from Crypto.Cipher import PKCS1_v1_5
++        from Crypto.Cipher import PKCS1_OAEP
+ 
+         key = RSA.import_key(AIRPORT_PRIVATE_KEY)
+-        cipher = PKCS1_v1_5.new(key)
+-        decrypted = cipher.decrypt(encrypted_key, None)
+-        return decrypted[:16] if decrypted else b"\x00" * 16
++        decrypted = PKCS1_OAEP.new(key).decrypt(encrypted_key)
++        if len(decrypted) != 16:
++            raise ValueError('RAOP AES key must be exactly 16 bytes')
++        return decrypted
+ 
+     def _init_decoder(self):
+         """初始化音频解码器"""
+@@ -1709,8 +1711,17 @@
+                 else:
+                     mv = memoryview(resampled.planes[0])
+                     parts.append(bytes(mv[:resampled.samples * ch2]))
+-            return b"".join(parts) if parts else silence
+-        except Exception:
++            pcm = b"".join(parts) if parts else silence
++            self._audit_ok = getattr(self, '_audit_ok', 0) + 1
++            if time.monotonic() - getattr(self, '_audit_at', 0) > 5:
++                self._audit_at = time.monotonic()
++                log.warning(f'AUDIO_AUDIT device={self.device_name} good={self._audit_ok} bad={getattr(self, "_audit_bad", 0)} bytes={len(pcm)} nonzero={any(pcm)}')
++            return pcm
++        except Exception as exc:
++            self._audit_bad = getattr(self, '_audit_bad', 0) + 1
++            if time.monotonic() - getattr(self, '_audit_error_at', 0) > 5:
++                self._audit_error_at = time.monotonic()
++                log.error(f'AUDIO_BAD device={self.device_name} count={self._audit_bad} error={type(exc).__name__}')
+             return silence
+ 
+     def _send_rtsp_response(self, sock: socket.socket, code: int, cseq: str, headers: dict | None = None):
+--- a/backend/app/engine/speaker.py
++++ b/backend/app/engine/speaker.py
+@@ -90,7 +90,10 @@
+             if self._should_use_music_api():
+                 ret = await self.auth.call_api(
+                     lambda: self.auth.mina_service.play_by_music_url(
+-                        self.device_id, url, audio_id=effective_audio_id
++                        self.device_id,
++                        url,
++                        _type=1 if (self.speaker.hardware or "").upper() == "OH2P" else 2,
++                        audio_id=effective_audio_id
+                     ),
+                     label="play_by_music_url",
+                 )
+--- a/backend/app/engine/airplay/audio_stream.py
++++ b/backend/app/engine/airplay/audio_stream.py
+@@ -334,8 +334,10 @@
+         ffmpeg_cmd = [
+             ffmpeg_bin,
+             "-loglevel", "error",
+-            "-fflags", "+nobuffer+flush_packets",
+-            "-flags", "low_delay",
++            # 已知输入为 PCM，避免 FFmpeg 默认数秒探测等待。
++            "-probesize", "32",
++            "-analyzeduration", "1",
++            "-fpsprobesize", "0",
+             "-f", "s16le",
+             "-ar", str(self._sample_rate),
+             "-ac", str(self._channels),
+--- a/backend/app/engine/airplay/speaker_airplay.py
++++ b/backend/app/engine/airplay/speaker_airplay.py
+@@ -35,6 +35,8 @@
+         self._play_grace_until: float = 0.0  # play 后宽限期
+         self._session_audio_id: str | None = None  # 当前会话匹配到的曲库 audioID (续播复用)
+         self._backfill_task: asyncio.Task | None = None  # 歌词迟到补发任务
++        self._volume_pending: int | None = None
++        self._volume_task: asyncio.Task | None = None
+ 
+     @property
+     def device_name(self) -> str:
+@@ -431,7 +433,29 @@
+ 
+         log.info(f"AirPlay 音量同步到 {self.device_name}: {vol_db} dB -> {volume}%")
+         if self._loop and self._loop.is_running():
+-            asyncio.run_coroutine_threadsafe(self.controller.set_volume(volume), self._loop)
++            # iOS 会在滑杆/会话切换时密集发送音量事件；逐条调用小米云会乱序，
++            # 造成音量泵动、爆音甚至短暂无声。160ms 去抖并串行提交最后值。
++            self._loop.call_soon_threadsafe(self._queue_volume_update, volume)
++
++    def _queue_volume_update(self, volume):
++        # All task/pending state belongs to the event loop, never the RTSP thread.
++        self._volume_pending = volume
++        if self._volume_task is None or self._volume_task.done():
++            self._volume_task = asyncio.create_task(self._flush_volume_updates())
++
++    async def _flush_volume_updates(self):
++        try:
++            while self._volume_pending is not None:
++                await asyncio.sleep(0.16)
++                volume = self._volume_pending
++                self._volume_pending = None
++                if volume is not None:
++                    ok = await self.controller.set_volume(volume)
++                    log.info(f'VOLUME_APPLY device={self.device_name} target={volume} ok={ok}')
++        finally:
++            self._volume_task = None
++            if self._volume_pending is not None:
++                self._volume_task = asyncio.create_task(self._flush_volume_updates())
+ 
+ 
+ class AirPlayManager:
