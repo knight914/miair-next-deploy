@@ -4,6 +4,14 @@
 
 **这不是 MiAir 官方仓库，也不是对最新版的替代推荐。** 上游：[deerwan/miair-next](https://github.com/deerwan/miair-next)。本部署包复现历史部署分支，固定源码提交和补丁内容，不追随 `latest`。老版本可能缺少上游后续修复；仅在可信局域网使用，部署前评估上游最新版本。
 
+## 直接交给 AI 部署
+
+将下面这段发给有权限访问你自己Linux主机的AI：
+
+> 请拉取 https://github.com/knight914/miair-next-deploy ，先读 AGENTS.md 和 README.md，检查我的主机、Docker、局域网及已有MiAir部署。新安装使用 scripts/deploy.sh 构建启动；若已有服务，不要擅自停止、覆盖或降级，先按无声专项教程核对。完成后给我管理页面地址，由我自己登录小米账号并验证声音。不要索取或上传我的凭据，不要开放公网。
+
+仓库已经整合部署脚本、四文件兼容补丁和MA无声排查；无需AI另找作者私有文件。**仍需自己的Linux主机、构建网络和账号初始化；不是保证所有机型一键有声的预构建镜像。**
+
 ## MA投放小爱没有声音？先看这里
 
 **[专项教程：Music Assistant → MiAir → 小爱，进度走但无声的排查与修复](docs/music-assistant-no-sound.md)**
@@ -28,10 +36,8 @@ git clone https://github.com/knight914/miair-next-deploy.git
 cd miair-next-deploy
 cp .env.example .env
 # 先阅读 .env，按需修改 Web 端口；多网卡主机设置自己的局域网 IP。
-./scripts/prepare.sh  # 固定提交拉取公开源码、校验原文件并应用补丁
-docker compose build --pull
-docker compose up -d
-docker compose ps
+./scripts/deploy.sh  # 新安装：环境检查 → 固定源码与补丁校验 → 构建 → 启动
+# 检测到已有MiAir或data时会退出，避免覆盖现有部署。
 ```
 
 访问 `http://<你自己的主机局域网IP>:8300`，创建独立管理员账号，按面板提示登录自己的小米账号，选择自己的音箱并启用 AirPlay / DLNA。首次启用后，用手机选择相应的 MiAir 接收器测试。
