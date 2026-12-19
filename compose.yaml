@@ -1,8 +1,12 @@
 services:
   miair:
     build:
-      context: ./.build/upstream
-    image: miair-next-local:0.6.1-compat1
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: ${MIAIR_BASE_IMAGE:-mrdeer1997/miair-next:0.11.1}
+    image: miair-next-local:0.11.1-compat
+    container_name: miair-next
     network_mode: host
     restart: unless-stopped
     environment:

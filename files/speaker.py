@@ -1,0 +1,369 @@
+"""小爱音箱控制模块"""
+
+import asyncio
+import json
+import logging
+import re
+import time
+
+from app.engine.auth import AuthManager
+from app.engine.config import Config, Speaker
+from app.engine.const import DEFAULT_AUDIO_ID, NEED_USE_PLAY_MUSIC_API
+
+log = logging.getLogger("miair")
+
+
+class SpeakerController:
+    """单个小爱音箱的控制接口"""
+
+    _LOGIN_FAILURE_RESTART_THRESHOLD = 6  # 连续失败 6 次后触发重启
+
+    def __init__(self, speaker: Speaker, auth: AuthManager, config: Config | None = None):
+        self.speaker = speaker
+        self.auth = auth
+        self.config = config
+        self._last_volume: int = 50  # 用于 unmute 恢复
+        self.consecutive_login_failures: int = 0  # 实例级计数，避免多音箱共享干扰
+
+    def _default_audio_id(self) -> str:
+        """小米云路线默认封面 audioID。
+
+        优先使用用户在 Web 配置的 default_audio_id (小米曲库某歌曲的 audioID)，
+        未配置时回退到内置默认值 const.DEFAULT_AUDIO_ID。
+        """
+        if self.config and self.config.default_audio_id and self.config.default_audio_id.strip():
+            return self.config.default_audio_id.strip()
+        return DEFAULT_AUDIO_ID
+
+    @classmethod
+    def _check_and_trigger_restart(cls, config=None, failure_count: int = 0):
+        """检查连续登录失败次数，达到阈值时触发进程重启"""
+        if failure_count >= cls._LOGIN_FAILURE_RESTART_THRESHOLD:
+            log.error(
+                f"连续 {failure_count} 次登录失败，正在重启程序以恢复服务..."
+            )
+            # 重启前推送通知, 让自愈动作对用户可见
+            if config is not None:
+                from app.engine.notify import notify_async
+                notify_async(
+                    config,
+                    "auto_restart",
+                    "[MiAir Next] 服务即将自动重启",
+                    f"连续 {failure_count} 次登录失败, 服务将自动重启以尝试恢复。"
+                    "若重启后仍收到此通知, 请到管理后台重新登录。",
+                )
+            from app.engine.restart import _restart_process
+            try:
+                asyncio.get_running_loop().call_soon(_restart_process)
+            except RuntimeError:
+                _restart_process()
+
+    @property
+    def device_id(self) -> str:
+        return self.speaker.device_id
+
+    @property
+    def did(self) -> str:
+        return self.speaker.did
+
+    def _should_use_music_api(self) -> bool:
+        # 用户显式设置的兼容模式优先于型号白名单: 触屏型号的 ROM 播放器
+        # 存在兼容性差异, 允许手动改走 play_by_url 作为兜底手段。
+        # 未显式设置时, 白名单型号 (触屏等) 默认走 play_by_music_url，
+        # 使 default_audio_id 指定的封面/触屏歌词在触屏音箱生效。
+        if self.speaker.compatibility_mode is not None:
+            return not self.speaker.compatibility_mode
+        if self.speaker.hardware and self.speaker.hardware.upper() in NEED_USE_PLAY_MUSIC_API:
+            return True
+        return not self.speaker.is_compatibility_mode()
+
+    async def play_url(self, url: str, audio_id: str | None = None) -> bool:
+        """让音箱播放指定 URL
+
+        audio_id: 小米云路线使用的 audioID (触屏歌词匹配命中的真实 ID)，
+        为空时回退默认 audioID。
+        """
+        effective_audio_id = audio_id or self._default_audio_id()
+        try:
+            await self.auth.ensure_login()
+            # 登录失效由 call_api 统一走三级降级链恢复并重试一次
+            # (MinaHTTPClient 的 401 → onTokenExpired → retry)
+            if self._should_use_music_api():
+                # 触屏歌词/封面开启时 _type=1 (audio_type=MUSIC) 是触屏进入
+                # 音乐语义的前提, 缺失时部分触屏型号 (X08C) 播放会话异常;
+                # 关闭时保持默认 _type=2 (audio_type 为空), 与既有行为一致
+                kwargs = {"audio_id": effective_audio_id}
+                if getattr(self.config, "touchscreen_lyrics", False) or (self.speaker.hardware or "").upper() == "OH2P":
+                    kwargs["_type"] = 1
+                ret = await self.auth.call_api(
+                    lambda: self.auth.mina_service.play_by_music_url(
+                        self.device_id, url, **kwargs
+                    ),
+                    label="play_by_music_url",
+                )
+                log.info(f"play_by_music_url device_id={self.device_id} ret={ret}")
+            else:
+                ret = await self.auth.call_api(
+                    lambda: self.auth.mina_service.play_by_url(self.device_id, url),
+                    label="play_by_url",
+                )
+                log.info(f"play_by_url device_id={self.device_id} ret={ret}")
+            return ret is not None
+        except Exception as e:
+            log.error(f"play_url 失败: {e}")
+            return False
+
+    async def search_audio_id(self, title: str, artist: str = "", fuzzy_fallback: bool = True) -> str:
+        """搜小米官方曲库，返回匹配到的 audioID（供触屏音箱拉取歌词/封面）；未命中返回 ""
+
+        fuzzy_fallback 参数(MinaClient.searchAudioId)：优先按「歌名完全相等 +
+        歌手包含匹配」精确命中；精确未命中时回退取搜索结果第一条。
+        fuzzy_fallback=False 供持续搜索场景使用（AirPlay 歌词监听器）：
+        滚动歌词行若模糊命中会被误判为切歌，导致反复重发播放指令。
+        """
+        title = (title or "").strip()
+        if not title:
+            return ""
+        artist = (artist or "").strip()
+        # 发送端常把歌名拼进歌手字段（"周杰伦--告白气球"、"搁浅 — 周杰伦"、
+        # "挚友 · Eric周兴哲"），拼查询词时剔除与歌名重复的部分，
+        # 避免杂质干扰搜索接口；歌手验证仍用原始 artist（双向包含）
+        query_artist = artist
+        for sep in ("--", " — ", " · ", "—", "·"):
+            if sep not in artist:
+                continue
+            parts = [p.strip() for p in artist.split(sep)]
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                continue
+            if parts[0].lower() == title.lower():
+                query_artist = parts[1]
+            elif parts[1].lower() == title.lower():
+                query_artist = parts[0]
+            break
+        query = f"{title}-{query_artist}" if query_artist else title
+        try:
+            # 登录失效时由 call_api 恢复凭据并重试一次
+            result = await self.auth.call_api(
+                lambda: self.auth.mina_service.mina_request(
+                    "/music/search",
+                    {
+                        "query": query,
+                        "queryType": "1",
+                        "offset": "0",
+                        "count": "6",
+                        "timestamp": str(int(time.time() * 1000)),
+                    },
+                ),
+                label="曲库搜索",
+            )
+        except Exception as e:
+            log.warning(f"曲库搜索失败 ({query}): {e}")
+            return ""
+
+        song_list = (result or {}).get("data", {}).get("songList") or []
+        if not song_list:
+            log.info(f"曲库搜索未命中 ({query})，回退默认 audioID")
+            return ""
+
+        # 优先「歌名完全相等 + 歌手包含」精确命中；精确未命中时回退策略：
+        # - fuzzy_fallback=True（默认，每首歌只搜一次的一次性场景）：
+        #   取搜索结果第一条，接口按相关度排序，首条通常就是目标歌；
+        # - fuzzy_fallback=False（AirPlay 歌词监听器等持续搜索场景）：
+        #   滚动歌词行若模糊"命中"会被误判为切歌，导致反复重发播放指令、
+        #   音箱频繁重连音频流（卡顿），必须严格拒绝。
+        # 歌手校验双向包含：发送端格式各异（Apple Music "陈奕迅 · 准备中"、
+        # QQ音乐 "周杰伦--青花瓷"、网易云 "梁博/日落大道"），
+        # 曲库歌手名通常包含在发送端字符串里，反之亦然。
+        first_artist = re.split(r"[;；,，&、/·・—]", artist)[0].strip() if artist else ""
+        artist_l = artist.lower()
+        for song in song_list:
+            name = song.get("name") or ""
+            song_artist = (song.get("artist") or {}).get("name") or ""
+            if name.lower() != title.lower():
+                continue
+            if first_artist:  # 无歌手信息时仅凭歌名命中
+                if first_artist.lower() not in song_artist.lower() and not (
+                    song_artist and song_artist.lower() in artist_l
+                ):
+                    continue
+            audio_id = str(song.get("audioID") or "")
+            if audio_id:
+                log.info(f"曲库搜索精确命中 ({query}) audioID={audio_id}")
+                return audio_id
+        if fuzzy_fallback:
+            audio_id = str(song_list[0].get("audioID") or "")
+            if audio_id:
+                first_name = song_list[0].get("name") or ""
+                log.info(f"曲库搜索无精确匹配，回退首条结果 ({query}) {first_name} audioID={audio_id}")
+                return audio_id
+        log.info(f"曲库搜索无匹配 ({query})，回退默认 audioID")
+        return ""
+
+    async def pause(self) -> bool:
+        """暂停播放"""
+        try:
+            await self.auth.ensure_login()
+            if self._should_use_music_api():
+                # 某些使用 play_by_music_url 的设备，调用 pause 后 API 状态不会
+                # 正确更新为 paused (status=2)，需改用 stop 来实现暂停语义
+                ret = await self.auth.call_api(
+                    lambda: self.auth.mina_service.player_stop(self.device_id),
+                    label="player_stop(as pause)",
+                )
+                log.info(f"player_stop(as pause) device_id={self.device_id} ret={ret}")
+            else:
+                ret = await self.auth.call_api(
+                    lambda: self.auth.mina_service.player_pause(self.device_id),
+                    label="player_pause",
+                )
+                log.info(f"player_pause device_id={self.device_id} ret={ret}")
+            return True
+        except Exception as e:
+            log.error(f"pause 失败: {e}")
+            return False
+
+    async def stop(self) -> bool:
+        """停止播放"""
+        try:
+            await self.auth.ensure_login()
+            # 某些型号的小爱音箱在 stop 后仍会残留缓存，
+            # 连续调用 stop + pause 可以更彻底地清空播放状态。
+            ret = await self.auth.call_api(
+                lambda: self.auth.mina_service.player_stop(self.device_id),
+                label="player_stop",
+            )
+            await self.pause()
+            log.info(f"player_stop device_id={self.device_id} ret={ret}")
+            return True
+        except Exception as e:
+            log.error(f"stop 失败: {e}")
+            # 走到这里说明凭据确实无法恢复,
+            # 才累计故障计数 (单次抖动不会误触发自动重启)
+            if AuthManager._is_login_error(e):
+                self.consecutive_login_failures += 1
+                SpeakerController._check_and_trigger_restart(self.auth.config, self.consecutive_login_failures)
+            return False
+
+    async def set_volume(self, volume: int) -> bool:
+        """设置音量 (0-100)"""
+        volume = max(0, min(100, volume))
+        try:
+            await self.auth.ensure_login()
+            await self.auth.call_api(
+                lambda: self.auth.mina_service.player_set_volume(self.device_id, volume),
+                label="set_volume",
+            )
+            if volume > 0:
+                self._last_volume = volume
+            log.info(f"set_volume device_id={self.device_id} volume={volume}")
+            return True
+        except Exception as e:
+            log.error(f"set_volume 失败: {e}")
+            return False
+
+    async def get_volume(self) -> int:
+        """获取当前音量"""
+        try:
+            await self.auth.ensure_login()
+            status = await self.auth.call_api(
+                lambda: self.auth.mina_service.player_get_status(self.device_id),
+                label="get_volume",
+            )
+            info_str = status.get("data", {}).get("info")
+            if not info_str:
+                # 空闲状态没有 info，沿用上次音量
+                return self._last_volume
+            info = json.loads(info_str)
+            volume = int(info.get("volume", 0))
+            if volume > 0:
+                self._last_volume = volume
+            return volume
+        except Exception as e:
+            log.error(f"get_volume 失败: {e}")
+            return self._last_volume
+
+    async def get_status(self) -> dict:
+        """获取播放状态
+
+        Returns:
+            dict: {status: int, volume: int}
+            status: 0=stopped, 1=playing, 2=paused
+        """
+        try:
+            await self.auth.ensure_login()
+            playing_info = await self.auth.call_api(
+                lambda: self.auth.mina_service.player_get_status(self.device_id),
+                label="get_status",
+            )
+
+            # 检查 API 响应码。如果 code != 0，说明请求失败（如超时 3012），
+            # 此时绝不能返回 status=0，否则会触发“已停止”的错误逻辑导致自动续播误触发。
+            if playing_info.get("code") != 0:
+                raise Exception(f"Mina API Error: {playing_info}")
+
+            data = playing_info.get("data", {})
+            info_str = data.get("info")
+            if not info_str:
+                # 设备未加载任何媒体时只返回 {"data": {"code": 0}}，不含 info。
+                # 注意"没有播放"不等于"没有 info"：暂停态（status=2）仍带 info，
+                # 那种情况走下面正常分支。缺 info 是正常状态而不是 API 错误：
+                # 用 idle 标记返回，调用方可据此区分"设备空闲"与"请求失败"，
+                # 避免把在线音箱误判为离线。
+                return {
+                    "status": 0,
+                    "volume": int(self._last_volume or 0),
+                    "idle": True,
+                }
+
+            info = json.loads(info_str)
+            # 获取成功，重置连续登录失败计数
+            self.consecutive_login_failures = 0
+            return {
+                "status": info.get("status", 0),
+                "volume": int(info.get("volume", 0)),
+            }
+        except Exception as e:
+            # call_api 内部已尝试三级降级链恢复, 走到这里说明凭据确实无法恢复,
+            # 才累计故障计数 (网络抖动不会误触发自动重启)
+            if AuthManager._is_login_error(e):
+                self.consecutive_login_failures += 1
+                SpeakerController._check_and_trigger_restart(self.auth.config, self.consecutive_login_failures)
+            # 向上抛出异常，让调用者（如 DeviceServer 的轮询任务）捕获并忽略本次轮询
+            raise Exception(f"get_status 失败: {e}")
+
+
+class SpeakerManager:
+    """管理所有音箱实例"""
+
+    def __init__(self, config: Config, auth: AuthManager):
+        self.config = config
+        self.auth = auth
+        self.controllers: dict[str, SpeakerController] = {}
+
+    async def init_speakers(self):
+        """初始化所有音箱控制器"""
+        # 从云端获取设备详细信息
+        await self.auth.update_speakers_info()
+
+        # 为每个启用的音箱创建控制器
+        for speaker in self.config.get_enabled_speakers():
+            if speaker.device_id:
+                self.controllers[speaker.did] = SpeakerController(speaker, self.auth, self.config)
+                log.info(
+                    f"已初始化音箱控制器: {speaker.get_dlna_name()} (did={speaker.did})"
+                )
+            else:
+                log.warning(
+                    f"音箱 did={speaker.did} 未找到 device_id，跳过"
+                )
+
+    def get_controller(self, did: str) -> SpeakerController | None:
+        """根据 DID 获取控制器"""
+        return self.controllers.get(did)
+
+    def get_controller_by_udn(self, udn: str) -> SpeakerController | None:
+        """根据 UDN 获取控制器"""
+        for controller in self.controllers.values():
+            if controller.speaker.udn == udn:
+                return controller
+        return None
