@@ -1,0 +1,4 @@
+# Dockerfile 与脚本必须保持 LF，Windows 克隆也不例外
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.py text eol=lf

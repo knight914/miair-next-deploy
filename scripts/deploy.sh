@@ -14,6 +14,26 @@ for cmd in docker python3; do
 done
 docker info >/dev/null
 
+# --- 自检仓库完整性：缺文件时给出明确提示，而不是让 docker build 报天书 ---
+missing=''
+for f in Dockerfile compose.yaml verify_before.py verify_after.py \
+         files/server.py files/speaker.py files/speaker_airplay.py scripts/check.py; do
+  [ -f "$f" ] || missing="$missing $f"
+done
+if [ -n "$missing" ]; then
+  echo "仓库不完整，缺少:$missing" >&2
+  echo '多半是下载不完整（例如 Git LFS/代理截断）。重新执行：' >&2
+  echo '  git clone https://github.com/knight914/miair-next-deploy.git' >&2
+  exit 1
+fi
+
+# --- 平台与架构预检 ---
+arch=$(uname -m)
+case "$arch" in
+  x86_64|amd64|aarch64|arm64) ;;
+  *) echo "未验证的架构 $arch：官方镜像只发布 amd64 / arm64。" >&2 ;;
+esac
+
 # --- 选 compose 后端 ---
 if docker compose version >/dev/null 2>&1; then
   COMPOSE='docker compose'
